@@ -5,18 +5,26 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.content.pm.PackageManager
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.MimeTypeMap
+import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -36,6 +44,8 @@ class MainActivity : Activity() {
         private const val REQ_NOTIF = 3
         private const val REQ_LAUNCH_NOTIF = 5
         private const val REQ_FILE = 9
+        private const val REQ_GEO = 11
+        private const val REQ_CAM = 13
         /** True while the app is on screen. */
         @Volatile var visible = false
         /** The page open in the app, so a chat you are already reading does not notify you. */
@@ -44,6 +54,8 @@ class MainActivity : Activity() {
 
     private var web: WebView? = null
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var geoPending: Pair<String, GeolocationPermissions.Callback>? = null
+    private var camPending: PermissionRequest? = null
     private var permStep = 99
     private var batteryPending = false
     private var settingsPending = false
@@ -114,6 +126,7 @@ class MainActivity : Activity() {
         w.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            setGeolocationEnabled(true)
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
             userAgentString = "$userAgentString MechVacTaskApp/${BuildConfig.VERSION_NAME}"
@@ -140,12 +153,45 @@ class MainActivity : Activity() {
         }
 
         w.webChromeClient = object : WebChromeClient() {
+            // the CRM's "Add my location" on a lead: only our own site, after Android's location permission
+            override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) {
+                if (Uri.parse(origin).host != baseHost) { callback.invoke(origin, false, false); return }
+                val fine = Manifest.permission.ACCESS_FINE_LOCATION
+                val coarse = Manifest.permission.ACCESS_COARSE_LOCATION
+                if (checkSelfPermission(fine) == PackageManager.PERMISSION_GRANTED || checkSelfPermission(coarse) == PackageManager.PERMISSION_GRANTED) {
+                    callback.invoke(origin, true, false)
+                } else {
+                    geoPending = origin to callback
+                    requestPermissions(arrayOf(fine, coarse), REQ_GEO)
+                }
+            }
+
+            // chat camera: only our own site, after Android's camera (and microphone, for video) permission
+            override fun onPermissionRequest(request: PermissionRequest) {
+                runOnUiThread {
+                    if (request.origin.host != baseHost) { request.deny(); return@runOnUiThread }
+                    val wanted = request.resources.filter { it == PermissionRequest.RESOURCE_VIDEO_CAPTURE || it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+                    if (wanted.isEmpty()) { request.deny(); return@runOnUiThread }
+                    val need = mutableListOf<String>()
+                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in wanted && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.CAMERA)
+                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in wanted && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.RECORD_AUDIO)
+                    if (need.isEmpty()) { request.grant(wanted.toTypedArray()); return@runOnUiThread }
+                    camPending?.deny()
+                    camPending = request
+                    requestPermissions(need.toTypedArray(), REQ_CAM)
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                if (camPending == request) camPending = null
+            }
+
             // profile photos, task attachments and chat files
             override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
                 return try {
-                    startActivityForResult(params.createIntent(), REQ_FILE)
+                    startActivityForResult(chooserIntent(params), REQ_FILE)
                     true
                 } catch (e: Exception) {
                     fileCallback = null
@@ -166,7 +212,8 @@ class MainActivity : Activity() {
                     .addRequestHeader("User-Agent", userAgent)
                     .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                     .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-                getSystemService(DownloadManager::class.java)?.enqueue(req)
+                getSystemService(DownloadManager::class.java)?.enqueue(req)?.let { myDownloads.add(it) }
+                watchDownloads()
                 Toast.makeText(this, "Downloading $name", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e2: Exception) { }
@@ -175,11 +222,43 @@ class MainActivity : Activity() {
         w.loadUrl(base + (path ?: "/dashboard.php"))
     }
 
+    // a finished download (quotation PDF, Excel export, task file) opens by itself
+    private val myDownloads = mutableSetOf<Long>()
+    private var downloadWatcher: BroadcastReceiver? = null
+
+    private fun watchDownloads() {
+        if (downloadWatcher != null) return
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent) {
+                val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
+                if (!myDownloads.remove(id)) return
+                val dm = getSystemService(DownloadManager::class.java) ?: return
+                val uri = try { dm.getUriForDownloadedFile(id) } catch (e: Exception) { null } ?: return
+                Files.open(this@MainActivity, uri, dm.getMimeTypeForDownloadedFile(id))
+            }
+        }
+        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        androidx.core.content.ContextCompat.registerReceiver(this, r, filter, androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
+        downloadWatcher = r
+    }
+
+    override fun onDestroy() {
+        downloadWatcher?.let { try { unregisterReceiver(it) } catch (e: Exception) { } }
+        downloadWatcher = null
+        super.onDestroy()
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_FILE) {
-            fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+            // every file chosen (several come back as ClipData), not only the first
+            val uris = mutableListOf<Uri>()
+            if (resultCode == RESULT_OK && data != null) {
+                data.clipData?.let { c -> for (i in 0 until c.itemCount) c.getItemAt(i).uri?.let { uris.add(it) } }
+                if (uris.isEmpty()) data.data?.let { uris.add(it) }
+            }
+            fileCallback?.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
             fileCallback = null
         }
     }
@@ -195,6 +274,40 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         val path = intent.getStringExtra(EXTRA_PATH) ?: return
         web?.loadUrl(Prefs(this).baseUrl + path)
+    }
+
+    /**
+     * Picker for the page's file box. Photos & videos open the phone's gallery (photo picker);
+     * documents open the file picker. Both let you choose many when the page allows it.
+     */
+    private fun chooserIntent(params: WebChromeClient.FileChooserParams): Intent {
+        val multi = params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val accepts = params.acceptTypes.flatMap { it.split(",") }.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val mediaOnly = accepts.isNotEmpty() && accepts.all { it.startsWith("image/") || it.startsWith("video/") }
+        if (mediaOnly) {
+            val images = accepts.all { it.startsWith("image/") }
+            val videos = accepts.all { it.startsWith("video/") }
+            if (Build.VERSION.SDK_INT >= 33) {
+                return Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    if (images) type = "image/*" else if (videos) type = "video/*"
+                    if (multi) putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, minOf(30, MediaStore.getPickImagesMaxLimit()))
+                }
+            }
+            return Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = if (images) "image/*" else if (videos) "video/*" else "*/*"
+                if (!images && !videos) putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multi)
+            }
+        }
+        // documents: turn ".pdf" style entries into types; if any is unknown (e.g. .dwg) show every file
+        val mimes = accepts.map { a -> if (a.startsWith(".")) MimeTypeMap.getSingleton().getMimeTypeFromExtension(a.substring(1)) else a }
+        return Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            if (mimes.isNotEmpty() && mimes.none { it == null }) putExtra(Intent.EXTRA_MIME_TYPES, mimes.filterNotNull().distinct().toTypedArray())
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multi)
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -345,6 +458,24 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_GEO) {
+            val ok = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+            geoPending?.let { (origin, cb) -> cb.invoke(origin, ok, false) }
+            geoPending = null
+            return
+        }
+        if (requestCode == REQ_CAM) {
+            camPending?.let { req ->
+                // grant what Android allowed: camera without microphone still gives photos and silent videos
+                val ok = req.resources.filter {
+                    (it == PermissionRequest.RESOURCE_VIDEO_CAPTURE && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) ||
+                    (it == PermissionRequest.RESOURCE_AUDIO_CAPTURE && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                }
+                if (ok.isEmpty() || ok.none { it == PermissionRequest.RESOURCE_VIDEO_CAPTURE }) req.deny() else req.grant(ok.toTypedArray())
+            }
+            camPending = null
+            return
+        }
         if (requestCode == REQ_LAUNCH_NOTIF) return
         if (requestCode == REQ_NOTIF && permStep < 3) {
             // if Android refused without a popup (refused before), the same step now opens Settings instead
