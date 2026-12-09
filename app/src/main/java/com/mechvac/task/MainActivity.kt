@@ -238,7 +238,9 @@ class MainActivity : Activity() {
             }
         }
         val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-        androidx.core.content.ContextCompat.registerReceiver(this, r, filter, androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
+        // the "download finished" message comes from Android itself, so the receiver must accept outside broadcasts
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(r, filter, Context.RECEIVER_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(r, filter)
         downloadWatcher = r
     }
 
