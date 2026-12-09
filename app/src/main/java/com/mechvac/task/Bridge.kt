@@ -20,6 +20,16 @@ class Bridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun version(): String = BuildConfig.VERSION_NAME
 
+    /** A page hands over a file it made (e.g. a CRM quotation PDF with unsaved edits): save it and open it. */
+    @JavascriptInterface
+    fun saveFile(name: String, mime: String, base64: String): Boolean {
+        val bytes = try { android.util.Base64.decode(base64, android.util.Base64.DEFAULT) } catch (e: Exception) { return false }
+        if (bytes.isEmpty() || bytes.size > 40 * 1024 * 1024) return false
+        val uri = Files.save(app, name, mime, bytes) ?: return false
+        activity.runOnUiThread { Files.open(activity, uri, mime) }
+        return true
+    }
+
     /** View-only chat files are on screen: block screenshots and screen recording (they come out black). */
     @JavascriptInterface
     fun secure(on: Boolean) = activity.setSecure(on)
